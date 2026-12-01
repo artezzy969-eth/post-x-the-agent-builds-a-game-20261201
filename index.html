@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>GRAVITY FLIP — one button, two worlds</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0b0b1a;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif; }
+  #wrap { position: relative; width: 100vw; height: 100vh; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: pointer; }
+  #hint { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%);
+    color: rgba(255,255,255,.45); font-size: 13px; letter-spacing: .12em;
+    text-transform: uppercase; pointer-events: none; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game"></canvas>
+  <div id="hint">Space / Click / Tap — flip gravity &nbsp;·&nbsp; R — restart</div>
+</div>
+<script>
+"use strict";
+/* GRAVITY FLIP — a gravity-flip runner.
+   You auto-run to the right. Press SPACE / click / tap to flip gravity
+   between the floor and the ceiling. Dodge the spikes, grab the stars,
+   reach the portal at 1500m to WIN. One hit = game over. */
+
+// ---------- setup ----------
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.floor(W * DPR); canvas.height = Math.floor(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener("resize", resize);
+resize();
+
+// ---------- constants ----------
+const GOAL_DIST = 1500;          // metres to the portal = WIN
+const GRAV = 2600;               // px / s^2
+const RUN_SPEED0 = 260;          // px / s at start
+const RUN_SPEED_MAX = 520;
+const GROUND_H = 64;             // floor / ceiling strip height
+const STAR_SCORE = 25;
+const DIST_SCORE_RATE = 1;       // 1 point per metre travelled
+
+// ---------- state ----------
+let state; // "menu" | "playing" | "won" | "dead"
+let player, cam, speed, dist, score, stars, obstacles, pickups, particles, trail;
+let spawnX, nextSpawnIn, time, best, endAt;
+
+function loadBest() {
+  try { return parseInt(localStorage.getItem("gf_best") || "0", 10) || 0; }
+  catch (e) { return 0; } // file:// / private mode may block storage — game must not crash
+}
+function saveBest() {
+  try { localStorage.setItem("gf_best", String(best)); } catch (e) { /* ignore */ }
+}
+
+function newGame() {
+  state = "menu";
+  player = {
+    x: 120, y: H - GROUND_H - 34, w: 34, h: 34,
+    vy: 0, grav: 1, grounded: true, rot: 0, coyote: 0
+  };
+  cam = 0; speed = RUN_SPEED0; dist = 0; score = 0; stars = 0;
+  obstacles = []; pickups = []; particles = []; trail = [];
+  spawnX = W + 200; nextSpawnIn = 420; time = 0; endAt = 0;
+  best = loadBest();
+}
+
+function startGame() {
+  newGame();
+  state = "playing";
+}
+
+function flip() {
+  if (state !== "playing") return;
+  if (!player.grounded && player.coyote <= 0) return; // no mid-air double flip
+  player.grav *= -1;
+  player.grounded = false;
+  player.coyote = 0;
+  burst(player.x + player.w / 2, player.grav === 1 ? player.y + player.h : player.y,
+        player.grav === 1 ? "#7df9ff" : "#ff9de2", 8);
+}
+
+function die() {
+  if (state !== "playing") return;
+  state = "dead";
+  endAt = time;
+  burst(player.x + player.w / 2, player.y + player.h / 2, "#ff5d5d", 26);
+  burst(player.x + player.w / 2, player.y + player.h / 2, "#ffd166", 14);
+  if (score > best) { best = score; saveBest(); }
+}
+
+function win() {
+  if (state !== "playing") return;
+  state = "won";
+  endAt = time;
+  burst(player.x + player.w / 2, player.y + player.h / 2, "#7dff9e", 30);
+  if (score > best) { best = score; saveBest(); }
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = 60 + Math.random() * 260;
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+                     life: 0.5 + Math.random() * 0.5, t: 0, color,
+                     r: 2 + Math.random() * 3 });
+  }
+}
+
+// ---------- spawning ----------
+function spawnPattern() {
+  const r = Math.random();
+  const baseY = (side) => side === 0 ? H - GROUND_H : GROUND_H; // 0 = floor, 1 = ceiling
+  if (r < 0.42) {
+    // spike cluster on one side (1-3 spikes)
+    const side = Math.random() < 0.5 ? 0 : 1;
+    const n = 1 + Math.floor(Math.random() * 3);
+    for (let i = 0; i < n; i++) {
+      obstacles.push({ x: spawnX + i * 46, side, w: 40, h: 44, kind: "spike" });
+    }
+    nextSpawnIn = 340 + Math.random() * 260;
+  } else if (r < 0.68) {
+    // spikes on BOTH sides, staggered — forces a well-timed flip
+    obstacles.push({ x: spawnX, side: 0, w: 40, h: 44, kind: "spike" });
+    obstacles.push({ x: spawnX + 150, side: 1, w: 40, h: 44, kind: "spike" });
+    nextSpawnIn = 380 + Math.random() * 220;
+  } else if (r < 0.86) {
+    // star arc: 3 stars floating mid-air, flip through them
+    const yMid = H / 2 + (Math.random() < 0.5 ? -70 : 70);
+    for (let i = 0; i < 3; i++) {
+      pickups.push({ x: spawnX + i * 56, y: yMid - Math.abs(i - 1) * 34,
+                     r: 13, taken: false, bob: Math.random() * 6.28 });
+    }
+    nextSpawnIn = 300 + Math.random() * 200;
+  } else {
+    // star line hugging the ceiling — reward for staying flipped
+    for (let i = 0; i < 4; i++) {
+      pickups.push({ x: spawnX + i * 52, y: GROUND_H + 34,
+                     r: 13, taken: false, bob: Math.random() * 6.28 });
+    }
+    nextSpawnIn = 320 + Math.random() * 200;
+  }
+  spawnX += nextSpawnIn;
+}
+
+// ---------- update ----------
+function update(dt) {
+  time += dt;
+  if (state === "playing") {
+    speed = Math.min(RUN_SPEED_MAX, RUN_SPEED0 + dist * 0.16);
+    const dx = speed * dt;
+    cam += dx;
+    dist += dx / 10; // 10 px = 1 metre
+    score = Math.floor(dist * DIST_SCORE_RATE) + stars * STAR_SCORE;
+
+    // spawn ahead
+    if (spawnX - cam < W + 400) spawnPattern();
+
+    // player physics
+    player.vy += GRAV * player.grav * dt;
+    player.y += player.vy * dt;
+    player.coyote = Math.max(0, player.coyote - dt);
+    const floorY = H - GROUND_H - player.h;
+    const ceilY = GROUND_H;
+    if (player.grav === 1 && player.y >= floorY) {
+      player.y = floorY; player.vy = 0;
+      if (!player.grounded) { player.grounded = true; player.coyote = 0.12; }
+    } else if (player.grav === -1 && player.y <= ceilY) {
+      player.y = ceilY; player.vy = 0;
+      if (!player.grounded) { player.grounded = true; player.coyote = 0.12; }
+    } else {
+      player.grounded = false;
+    }
+    // spin while flipping
+    const targetRot = player.grav === 1 ? 0 : Math.PI;
+    let d = targetRot - player.rot;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    player.rot += d * Math.min(1, dt * 14);
+
+    // motion trail (last 8 positions, fades out)
+    trail.push({ x: player.x, y: player.y, rot: player.rot });
+    if (trail.length > 8) trail.shift();
+
+    // collisions
+    const px0 = player.x + 4, px1 = player.x + player.w - 4;
+    const py0 = player.y + 4, py1 = player.y + player.h - 4;
+    for (const o of obstacles) {
+      const ox = o.x - cam;
+      if (ox + o.w < -60 || ox > W + 60) continue;
+      const oy = o.side === 0 ? H - GROUND_H - o.h : GROUND_H;
+      // spike hitbox is narrower than the drawn triangle (forgiving)
+      const hx0 = ox + 9, hx1 = ox + o.w - 9;
+      const hy0 = o.side === 0 ? oy + 14 : oy;
+      const hy1 = o.side === 0 ? oy + o.h : oy + o.h - 14;
+      if (px1 > hx0 && px0 < hx1 && py1 > hy0 && py0 < hy1) { die(); break; }
+    }
+    if (state === "playing") {
+      for (const p of pickups) {
+        if (p.taken) continue;
+        const px = p.x - cam, py = p.y + Math.sin(time * 3 + p.bob) * 5;
+        const cx = player.x + player.w / 2, cy = player.y + player.h / 2;
+        const ddx = cx - px, ddy = cy - py;
+        if (ddx * ddx + ddy * ddy < (p.r + 20) * (p.r + 20)) {
+          p.taken = true; stars++;
+          score = Math.floor(dist) + stars * STAR_SCORE;
+          burst(px, py, "#ffd166", 10);
+        }
+      }
+    }
+
+    // prune behind
+    obstacles = obstacles.filter(o => o.x - cam > -120);
+    pickups = pickups.filter(p => !p.taken && p.x - cam > -120);
+
+    if (dist >= GOAL_DIST) win();
+  }
+
+  // particles always animate
+  for (const pt of particles) {
+    pt.t += dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 300 * dt;
+  }
+  particles = particles.filter(p => p.t < p.life);
+}
+
+// ---------- draw ----------
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#141433"); g.addColorStop(0.5, "#0b0b1a"); g.addColorStop(1, "#1a0b2e");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // stars
+  ctx.fillStyle = "rgba(255,255,255,.55)";
+  for (let i = 0; i < 70; i++) {
+    const sx = (i * 173.3 + 40 - cam * 0.12) % (W + 80);
+    const sy = (i * 97.7) % (H - 140) + 20;
+    const tw = 0.35 + 0.3 * Math.sin(time * 2 + i);
+    ctx.globalAlpha = Math.max(0.1, tw);
+    ctx.fillRect(sx < 0 ? sx + W + 80 : sx, sy, 2, 2);
+  }
+  ctx.globalAlpha = 1;
+  // distant skyline silhouettes
+  ctx.fillStyle = "#12122b";
+  for (let i = 0; i < 24; i++) {
+    const bx = (i * 211 - cam * 0.3) % (W + 220);
+    const bh = 40 + ((i * 53) % 90);
+    ctx.fillRect(bx < 0 ? bx + W + 220 : bx, H - GROUND_H - bh, 90, bh);
+  }
+}
+
+function drawGround() {
+  // floor
+  ctx.fillStyle = "#1d1d42"; ctx.fillRect(0, H - GROUND_H, W, GROUND_H);
+  ctx.fillStyle = "#7df9ff"; ctx.fillRect(0, H - GROUND_H, W, 3);
+  ctx.fillStyle = "rgba(125,249,255,.12)";
+  for (let x = -((cam % 80) + 80); x < W; x += 80) ctx.fillRect(x, H - GROUND_H + 22, 40, 3);
+  // ceiling
+  ctx.fillStyle = "#2a1030"; ctx.fillRect(0, 0, W, GROUND_H);
+  ctx.fillStyle = "#ff9de2"; ctx.fillRect(0, GROUND_H - 3, W, 3);
+  ctx.fillStyle = "rgba(255,157,226,.12)";
+  for (let x = -((cam % 80) + 80); x < W; x += 80) ctx.fillRect(x, GROUND_H - 25, 40, 3);
+}
+
+function drawPlayer() {
+  // fading motion trail
+  for (let i = 0; i < trail.length; i++) {
+    const t = trail[i], a = (i + 1) / trail.length * 0.22;
+    ctx.save();
+    ctx.translate(t.x + player.w / 2, t.y + player.h / 2);
+    ctx.rotate(t.rot);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = "#7df9ff";
+    const s = player.w * (0.55 + 0.45 * (i + 1) / trail.length);
+    roundRect(-s / 2, -s / 2, s, s, 6);
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+  const cx = player.x + player.w / 2, cy = player.y + player.h / 2;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(player.rot);
+  ctx.fillStyle = "#7df9ff";
+  ctx.shadowColor = "#7df9ff"; ctx.shadowBlur = 18;
+  roundRect(-player.w / 2, -player.h / 2, player.w, player.h, 8);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  // eyes face the direction of gravity (down when grav=1)
+  ctx.fillStyle = "#0b0b1a";
+  ctx.fillRect(-11, 2, 8, 8);
+  ctx.fillRect(3, 2, 8, 8);
+  ctx.restore();
+}
+
+function drawSpike(o) {
+  const ox = o.x - cam;
+  const oy = o.side === 0 ? H - GROUND_H : GROUND_H;
+  ctx.fillStyle = "#ff5d5d";
+  ctx.shadowColor = "#ff5d5d"; ctx.shadowBlur = 12;
+  ctx.beginPath();
+  if (o.side === 0) { // floor spike points up
+    ctx.moveTo(ox, oy); ctx.lineTo(ox + o.w / 2, oy - o.h); ctx.lineTo(ox + o.w, oy);
+  } else { // ceiling spike points down
+    ctx.moveTo(ox, oy + o.h); ctx.lineTo(ox + o.w / 2, oy); ctx.lineTo(ox + o.w, oy + o.h);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0;
+}
+
+function drawStar(p) {
+  const px = p.x - cam, py = p.y + Math.sin(time * 3 + p.bob) * 5;
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(time * 1.5 + p.bob);
+  ctx.fillStyle = "#ffd166";
+  ctx.shadowColor = "#ffd166"; ctx.shadowBlur = 14;
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = i * Math.PI / 4, r = i % 2 === 0 ? p.r : p.r * 0.45;
+    ctx[i === 0 ? "moveTo" : "lineTo"](Math.cos(a) * r, Math.sin(a) * r);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawPortal() {
+  const px = GOAL_DIST * 10 - cam;
+  if (px < -80 || px > W + 80) return;
+  const cy = H / 2;
+  ctx.save();
+  ctx.translate(px, cy);
+  const pulse = 1 + 0.08 * Math.sin(time * 4);
+  ctx.scale(pulse, pulse);
+  ctx.strokeStyle = "#7dff9e"; ctx.lineWidth = 6;
+  ctx.shadowColor = "#7dff9e"; ctx.shadowBlur = 24;
+  ctx.beginPath(); ctx.ellipse(0, 0, 26, 70, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = "rgba(125,255,158,.18)";
+  ctx.beginPath(); ctx.ellipse(0, 0, 26, 70, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = "#7dff9e";
+  ctx.font = "bold 15px 'Segoe UI', sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("PORTAL", px, cy - 92);
+}
+
+function drawHUD() {
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 26px 'Segoe UI', sans-serif";
+  ctx.fillText("SCORE " + score, 18, 40);
+  ctx.font = "16px 'Segoe UI', sans-serif";
+  ctx.fillStyle = "rgba(255,255,255,.75)";
+  ctx.fillText("★ " + stars + "   ·   " + Math.floor(dist) + "m / " + GOAL_DIST + "m", 18, 66);
+  ctx.fillStyle = "rgba(255,255,255,.6)";
+  ctx.font = "14px 'Segoe UI', sans-serif";
+  ctx.fillText("BEST " + best, 18, 88);
+  // progress bar to portal
+  const bw = Math.min(260, W - 36);
+  ctx.fillStyle = "rgba(255,255,255,.15)";
+  roundRect(18, 100, bw, 8, 4); ctx.fill();
+  ctx.fillStyle = "#7dff9e";
+  roundRect(18, 100, bw * Math.min(1, dist / GOAL_DIST), 8, 4); ctx.fill();
+  // speed indicator
+  ctx.fillStyle = "rgba(255,255,255,.5)";
+  ctx.font = "13px 'Segoe UI', sans-serif";
+  ctx.fillText("SPEED ×" + (speed / RUN_SPEED0).toFixed(2), 18, 132);
+}
+
+function centerText(lines, y0, gap) {
+  ctx.textAlign = "center";
+  lines.forEach((ln, i) => {
+    ctx.font = ln.font;
+    ctx.fillStyle = ln.color;
+    ctx.fillText(ln.text, W / 2, y0 + i * gap);
+  });
+}
+
+function drawMenu() {
+  ctx.fillStyle = "rgba(5,5,18,.55)"; ctx.fillRect(0, 0, W, H);
+  centerText([
+    { text: "GRAVITY FLIP", font: "bold 56px 'Segoe UI', sans-serif", color: "#7df9ff" },
+    { text: "one button · two worlds", font: "20px 'Segoe UI', sans-serif", color: "rgba(255,255,255,.8)" },
+    { text: "SPACE / CLICK / TAP to flip gravity — dodge the spikes, grab the stars,", font: "17px 'Segoe UI', sans-serif", color: "#fff" },
+    { text: "reach the portal at " + GOAL_DIST + "m to WIN. One hit and it's over.", font: "17px 'Segoe UI', sans-serif", color: "#fff" },
+    { text: "▶  PRESS SPACE OR TAP TO START", font: "bold 22px 'Segoe UI', sans-serif", color: "#ffd166" },
+    { text: best > 0 ? "BEST SCORE: " + best : "", font: "16px 'Segoe UI', sans-serif", color: "rgba(255,255,255,.6)" },
+  ], H / 2 - 130, 44);
+}
+
+function drawDead() {
+  ctx.fillStyle = "rgba(20,2,8,.6)"; ctx.fillRect(0, 0, W, H);
+  centerText([
+    { text: "WRECKED!", font: "bold 52px 'Segoe UI', sans-serif", color: "#ff5d5d" },
+    { text: "You made it " + Math.floor(dist) + "m · " + stars + " stars", font: "20px 'Segoe UI', sans-serif", color: "#fff" },
+    { text: "SCORE " + score + (score >= best && score > 0 ? "  —  NEW BEST!" : "   ·   BEST " + best), font: "bold 24px 'Segoe UI', sans-serif", color: "#ffd166" },
+    { text: "PRESS R OR TAP TO RUN AGAIN", font: "bold 20px 'Segoe UI', sans-serif", color: "#7df9ff" },
+  ], H / 2 - 90, 48);
+}
+
+function drawWon() {
+  ctx.fillStyle = "rgba(2,20,8,.6)"; ctx.fillRect(0, 0, W, H);
+  centerText([
+    { text: "★ YOU WIN! ★", font: "bold 52px 'Segoe UI', sans-serif", color: "#7dff9e" },
+    { text: "Portal reached at " + GOAL_DIST + "m with " + stars + " stars collected", font: "20px 'Segoe UI', sans-serif", color: "#fff" },
+    { text: "FINAL SCORE " + score + (score >= best && score > 0 ? "  —  NEW BEST!" : "   ·   BEST " + best), font: "bold 24px 'Segoe UI', sans-serif", color: "#ffd166" },
+    { text: "PRESS R OR TAP TO PLAY AGAIN", font: "bold 20px 'Segoe UI', sans-serif", color: "#7df9ff" },
+  ], H / 2 - 90, 48);
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function draw() {
+  drawBackground();
+  drawGround();
+  drawPortal();
+  for (const o of obstacles) drawSpike(o);
+  for (const p of pickups) if (!p.taken) drawStar(p);
+  for (const pt of particles) {
+    ctx.globalAlpha = Math.max(0, 1 - pt.t / pt.life);
+    ctx.fillStyle = pt.color;
+    ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (state !== "menu") drawPlayer();
+  if (state === "playing" || state === "dead" || state === "won") drawHUD();
+  if (state === "menu") drawMenu();
+  if (state === "dead") drawDead();
+  if (state === "won") drawWon();
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.033, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ---------- input ----------
+function primaryAction() {
+  if (state === "menu") startGame();
+  else if (state === "playing") flip();
+  else if (time - endAt > 0.6) startGame(); // dead / won: brief lockout so a mashed flip key can't skip the end screen
+}
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space" || e.code === "ArrowUp" || e.code === "KeyW") {
+    e.preventDefault();
+    if (e.repeat) return;
+    primaryAction();
+  } else if (e.code === "KeyR") {
+    startGame();
+  }
+});
+canvas.addEventListener("pointerdown", (e) => { e.preventDefault(); primaryAction(); });
+
+// expose minimal hooks for automated play-testing (no network, no secrets)
+window.__gf = {
+  get state() { return state; },
+  get score() { return score; },
+  get dist() { return dist; },
+  get stars() { return stars; },
+  get grav() { return player.grav; },
+  get y() { return player.y; },
+  start: startGame,
+  flip,
+};
+
+newGame();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
