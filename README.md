@@ -12,7 +12,7 @@ GRAVITY FLIP — a gravity-flip runner built from one prompt, filmed live. Built
 
 ## The video
 
-`video.mp4` — 1920×1080, H.264 + AAC, 27.52 seconds. It shows the prompt, the agent working, and real GRAVITY FLIP gameplay played live, and ends on make.fun's referral end card with the code `06fzb26q` typed into its field. The brand badge sits on screen from the first frame until the end card. The video is posted natively on X; `POST.json` names the post.
+`video.mp4` — 1920×1080, H.264 + AAC, 27.52 seconds. It shows the single prompt going in, the agent building the game from it, and real GRAVITY FLIP gameplay played live, and ends on make.fun's referral end card with the code `06fzb26q` typed into its field. The brand badge sits on screen from the first frame until the end card. The video is posted natively on X; `POST.json` names the post.
 
 ## Run it
 
